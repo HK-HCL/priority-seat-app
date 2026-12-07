@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Priority Seat Reservation</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 20px; max-width: 440px; margin: auto; color: #222; }
+    h2 { margin-bottom: 12px; }
+    .card { border: 1px solid #ddd; border-radius: 8px; padding: 14px; margin-bottom: 14px; background: #fafafa; }
+    label { display: block; margin-top: 10px; font-weight: 600; }
+    select, button { width: 100%; padding: 12px; margin-top: 8px; font-size: 16px; border-radius: 6px; }
+    button { background: #0066cc; color: white; border: none; font-weight: 600; cursor: pointer; }
+    button.nfc { background: #008060; }
+    button.cancel { background: #cc3300; }
+    button:disabled { background: #b0b8c1; cursor: not-allowed; }
+    .status-box { padding: 14px; background: #eef4ff; border-left: 4px solid #0066cc; border-radius: 6px; }
+    .badge { display: inline-block; padding: 3px 8px; background: #e0e0e0; border-radius: 4px; font-family: monospace; }
+  </style>
+</head>
+<body>
+  <h2>Priority Seat Reservation</h2>
+
+  <!-- Step 1: NFC Scan -->
+  <div class="card">
+    <button id="scanTagBtn" class="nfc">1. Scan Seat NFC Tag</button>
+    <p style="margin: 10px 0 0;">
+      <strong>Verified Seat:</strong> <span id="seatIdText" class="badge">Not scanned</span>
+    </p>
+  </div>
+
+  <!-- Step 2: Bluetooth Connect -->
+  <div class="card">
+    <button id="connectBtn">2. Connect to micro:bit</button>
+  </div>
+
+  <!-- Step 3: Select Stops & Reserve -->
+  <div class="card">
+    <label for="boardStop">Boarding Stop:</label>
+    <select id="boardStop">
+      <option value="Stop 1 - Tsim Sha Tsui">Stop 1 - Tsim Sha Tsui</option>
+      <option value="Stop 2 - Jordan">Stop 2 - Jordan</option>
+      <option value="Stop 3 - Yau Ma Tei">Stop 3 - Yau Ma Tei</option>
+      <option value="Stop 4 - Mong Kok">Stop 4 - Mong Kok</option>
+    </select>
+
+    <label for="alightStop">Alighting Stop:</label>
+    <select id="alightStop">
+      <option value="Stop 2 - Jordan">Stop 2 - Jordan</option>
+      <option value="Stop 3 - Yau Ma Tei">Stop 3 - Yau Ma Tei</option>
+      <option value="Stop 4 - Mong Kok">Stop 4 - Mong Kok</option>
+      <option value="Stop 5 - Prince Edward">Stop 5 - Prince Edward</option>
+    </select>
+
+    <button id="reserveBtn" disabled>3. Reserve Priority Seat</button>
+    <button id="cancelBtn" class="cancel" disabled>Release / Cancel Seat</button>
+  </div>
+
+  <!-- Live Status from micro:bit -->
+  <div class="status-box">
+    <strong>System Status:</strong>
+    <p id="statusText" style="margin: 6px 0 0;">Waiting to scan NFC tag and connect...</p>
+  </div>
+
+  <script>
+    // Nordic UART Service UUIDs for micro:bit
+    const UART_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+    const UART_TX_CHARACTERISTIC_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"; // micro:bit -> phone
+    const UART_RX_CHARACTERISTIC_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"; // phone -> micro:bit
+
+    let scannedSeatId = null;
+    let rxCharacteristic = null;
+
+    const statusText = document.getElementById("statusText");
+    const seatIdText = document.getElementById("seatIdText");
+    const reserveBtn = document.getElementById("reserveBtn");
+    const cancelBtn = document.getElementById("cancelBtn");
+
+    function updateButtonStates() {
+      const ready = Boolean(scannedSeatId && rxCharacteristic);
+      reserveBtn.disabled = !ready;
+      cancelBtn.disabled = !rxCharacteristic;
+    }
+
+    // 1. Scan NFC Tag
+    document.getElementById("scanTagBtn").addEventListener("click", async () => {
+      if (!("NDEFReader" in window)) {
+        statusText.textContent = "Web NFC not supported. Use Chrome on Android over HTTPS.";
+        return;
+      }
+
+      try {
+        const ndef = new NDEFReader();
+        await ndef.scan();
+        statusText.textContent = "Hold the back of your Android phone against the seat's NFC tag...";
+
+        ndef.onreading = ({ serialNumber, message }) => {
+          // Use hardware UID by default, or override with NDEF text record if programmed
+          let tagId = serialNumber || "UNKNOWN-TAG";
+          for (const record of message.records) {
+            if (record.recordType === "text") {
+              tagId = new TextDecoder().decode(record.data);
+            }
+          }
+
+          scannedSeatId = tagId;
+          seatIdText.textContent = scannedSeatId;
+          statusText.textContent = `Seat (${scannedSeatId}) verified!`;
+          updateButtonStates();
+        };
+      } catch (err) {
+        statusText.textContent = "NFC Error: " + err.message;
+      }
+    });
+
+    // 2. Connect to micro:bit via Web Bluetooth
+    document.getElementById("connectBtn").addEventListener("click", async () => {
+      try {
+        const device = await navigator.bluetooth.requestDevice({
+          filters: [{ namePrefix: "BBC micro:bit" }],
+          optionalServices: [UART_SERVICE_UUID]
+        });
+
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(UART_SERVICE_UUID);
+
+        // Listen for messages from micro:bit
+        const txChar = await service.getCharacteristic(UART_TX_CHARACTERISTIC_UUID);
+        await txChar.startNotifications();
+        txChar.addEventListener("characteristicvaluechanged", (event) => {
+          const msg = new TextDecoder().decode(event.target.value).trim();
+          statusText.textContent = "micro:bit: " + msg;
+        });
+
+        // Get write characteristic to send commands
+        rxCharacteristic = await service.getCharacteristic(UART_RX_CHARACTERISTIC_UUID);
+
+        statusText.textContent = "Connected to micro:bit!";
+        updateButtonStates();
+      } catch (err) {
+        statusText.textContent = "Bluetooth Error: " + err.message;
+      }
+    });
+
+    async function sendCommand(cmd) {
+      if (!rxCharacteristic) return;
+      const encoded = new TextEncoder().encode(cmd + "\n");
+      await rxCharacteristic.writeValueWithoutResponse(encoded);
+    }
+
+    // 3. Reserve Seat
+    reserveBtn.addEventListener("click", () => {
+      const from = document.getElementById("boardStop").value;
+      const to = document.getElementById("alightStop").value;
+
+      if (from === to) {
+        statusText.textContent = "Please choose different boarding and alighting stops.";
+        return;
+      }
+
+      sendCommand(`RESERVE:${scannedSeatId}|${from}->${to}`);
+    });
+
+    // Cancel / Release Seat
+    cancelBtn.addEventListener("click", () => {
+      sendCommand("CANCEL");
+    });
+  </script>
+</body>
+</html>
+
